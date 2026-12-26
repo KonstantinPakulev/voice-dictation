@@ -94,6 +94,8 @@ export async function transcribe(
 	if (language !== null && !LANGUAGE.test(language)) return failure(400, "invalid language");
 	const prompt = request.query.get("prompt");
 	if (prompt !== null && [...prompt].length > PROMPT_MAX) return failure(400, "prompt too long");
+	const partial = request.query.get("partial");
+	if (partial !== null && partial !== "" && partial !== "1") return failure(400, "invalid partial");
 
 	const resolved = resolveConfig(config.state(VoiceDictationFile));
 	if (resolved === undefined) {
@@ -120,6 +122,8 @@ export async function transcribe(
 	form.set("model", resolved.model);
 	if (language !== null && language !== "") form.set("language", language);
 	if (prompt !== null && prompt !== "") form.set("prompt", prompt);
+	// A partial window is short and often starts or ends in silence: let Speaches cut silent parts.
+	if (partial === "1") form.set("vad_filter", "true");
 
 	const endpoint = `${resolved.speachesUrl.replace(/\/+$/, "")}/v1/audio/transcriptions`;
 	const send = options.fetch ?? fetch;

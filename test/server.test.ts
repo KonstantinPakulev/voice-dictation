@@ -136,10 +136,17 @@ describe("the transcribe route", () => {
 			assert.equal(form.get("model"), "deepdml/faster-whisper-large-v3-turbo-ct2");
 			assert.equal(form.get("language"), "ru");
 			assert.equal(form.get("prompt"), "Names and terms");
+			assert.equal(form.get("vad_filter"), null);
 			const file = form.get("file");
 			assert.ok(file instanceof File);
 			assert.equal(file.name, "audio.webm");
 			assert.deepEqual(new Uint8Array(await file.arrayBuffer()), audio);
+
+			// A partial preview asks Speaches to cut silence from the short window.
+			const partial = await send(t, token, audio, "audio/webm", "?partial=1");
+			assert.equal(partial.status, 200);
+			const partialForm = await formOf(speaches.requests[1]!);
+			assert.equal(partialForm.get("vad_filter"), "true");
 		} finally {
 			await speaches.close();
 		}
@@ -186,6 +193,9 @@ describe("the transcribe route", () => {
 
 		const badType = await send(t, token, new Uint8Array([1]), "text/plain");
 		assert.equal(badType.status, 400);
+
+		const badPartial = await send(t, token, new Uint8Array([1]), "audio/webm", "?partial=yes");
+		assert.equal(badPartial.status, 400);
 	});
 
 	it("answers 502 when Speaches is down or fails, without leaking details", async () => {

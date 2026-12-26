@@ -9,7 +9,7 @@ export type DictationLanguage = "auto" | "ru" | "en";
 export const LanguagePreference = voiceDictationPlugin.preference<DictationLanguage>("language", {
 	version: 1,
 	schema: oneOf("auto", "ru", "en"),
-	default: "ru",
+	default: "en",
 });
 
 export const PromptPreference = voiceDictationPlugin.preference<string>("prompt", {

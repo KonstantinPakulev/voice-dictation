@@ -1,6 +1,6 @@
 // The voice dictation page facet: the composer's dictate button and the preferences' rows.
 
-import { IconButton } from "@earendil-works/elanor-react";
+import { Composer, IconButton } from "@earendil-works/elanor-react";
 import { defineFacet, SIGN_IN_STORAGE } from "@earendil-works/pi-roam/v1";
 import { ErrorLine, StopCircleIcon, useAction, useMessages, ValueRow } from "@earendil-works/pi-roam/v1/web";
 import {
@@ -19,12 +19,32 @@ import { type DictationLanguage, LanguagePreference, PromptPreference } from "./
 const MAX_RECORDING_MS = 120_000;
 /** How long a transcription request may take, in milliseconds. */
 const TRANSCRIBE_TIMEOUT_MS = 60_000;
+/** How often the recorder delivers a chunk, in milliseconds. */
+const CHUNK_MS = 500;
+/** How often a partial transcription of the recent audio is asked for, in milliseconds. */
+const PARTIAL_STEP_MS = 1200;
+/** Up to how long a recording asks for partial transcriptions, in milliseconds. */
+const PARTIAL_MAX_MS = 60_000;
+/** How long a partial transcription request may take, in milliseconds. */
+const PARTIAL_TIMEOUT_MS = 15_000;
 /** The recording formats to try, in order. */
 const RECORDER_MIMES = ["audio/webm;codecs=opus", "audio/mp4"] as const;
 
 type Phase = "idle" | "requesting" | "recording" | "transcribing";
 type ErrorKind = "microphone" | "recorder" | "transcribe";
 type Failure = { readonly kind: ErrorKind; readonly detail?: string };
+/** The transcript the button currently holds in the composer field, and the snapshots that let it replace it. */
+type Live = {
+	readonly placed: boolean;
+	readonly degraded: boolean;
+	readonly prefix: string | undefined;
+	readonly expected: string | undefined;
+	readonly text: string;
+};
+
+function freshLive(): Live {
+	return { placed: false, degraded: false, prefix: undefined, expected: undefined, text: "" };
+}
 
 const ERROR_MESSAGES: Readonly<Record<ErrorKind, "errorMicrophone" | "errorRecorder" | "errorTranscribe">> = {
 	microphone: "errorMicrophone",
@@ -62,9 +82,18 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 	const [phase, setPhase] = useState<Phase>("idle");
 	const [error, setError] = useState<Failure | undefined>(undefined);
 	const [elapsed, setElapsed] = useState(0);
+	const [preview, setPreview] = useState("");
 	const recorderRef = useRef<MediaRecorder | null>(null);
 	const streamRef = useRef<MediaStream | null>(null);
 	const chunksRef = useRef<Blob[]>([]);
+	const mimeRef = useRef<string>("audio/webm");
+	const recordingRef = useRef(false);
+	const partialSeqRef = useRef(0);
+	const partialInFlightRef = useRef(false);
+	const partialSentRef = useRef(0);
+	const startedAtRef = useRef(0);
+	const liveRef = useRef<Live>(freshLive());
+	const actions = Composer.useActions();
 	const runRef = useRef(0);
 	const aliveRef = useRef(true);
 
@@ -95,10 +124,12 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 		aliveRef.current = true;
 		return () => {
 			aliveRef.current = false;
+			recordingRef.current = false;
 			runRef.current += 1;
 			clearRecorder();
 			releaseStream();
 			chunksRef.current = [];
+			liveRef.current = freshLive();
 		};
 	}, [clearRecorder, releaseStream]);
 
@@ -112,10 +143,14 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 	}, [phase]);
 
 	const stopRecording = useCallback(() => {
+		recordingRef.current = false;
+		partialSeqRef.current += 1;
+		partialInFlightRef.current = false;
 		const recorder = recorderRef.current;
 		if (recorder === null || recorder.state === "inactive") {
 			recorderRef.current = null;
 			releaseStream();
+			setPreview("");
 			setPhase("idle");
 			return;
 		}
@@ -126,6 +161,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 		} catch {
 			recorderRef.current = null;
 			releaseStream();
+			setPreview("");
 			setError({ kind: "transcribe" });
 			setPhase("idle");
 		}
@@ -139,33 +175,125 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 
 	const isCurrent = (run: number) => aliveRef.current && runRef.current === run;
 
+	/** Puts the final transcript into the field after the live one. */
+	function settle(finalText: string) {
+		const live = liveRef.current;
+		liveRef.current = freshLive();
+		settleWith(actions, live, finalText, insert, focus);
+	}
+
+	/**
+	 * Shows `text` as the live transcript in the composer field: the first time it inserts it, later it undoes its own
+	 * last insert (a history step of the composer) and inserts the revision in its place. If the person touched the
+	 * field meanwhile, it stops replacing (`degraded`) and returns false, so the caller shows the preview instead.
+	 */
+	const liveUpdate = useCallback(
+		(text: string): boolean => {
+			const desired = text.trim();
+			const live = liveRef.current;
+			if (live.degraded) return false;
+			const snapshot = () => JSON.stringify(actions.getValue());
+			const current = snapshot();
+			if (!live.placed) {
+				if (desired === "") return true;
+				actions.insert(desired, { space: true });
+				const after = snapshot();
+				if (after === current) return true;
+				liveRef.current = { placed: true, degraded: false, prefix: current, expected: after, text: desired };
+				return true;
+			}
+			if (current !== live.expected) {
+				liveRef.current = { ...live, degraded: true };
+				return false;
+			}
+			if (desired === live.text) return true;
+			actions.undo();
+			if (snapshot() !== live.prefix) {
+				actions.redo();
+				liveRef.current = { ...live, degraded: true };
+				return false;
+			}
+			if (desired === "") {
+				liveRef.current = freshLive();
+				return true;
+			}
+			actions.insert(desired, { space: true });
+			const after = snapshot();
+			if (after === live.prefix) {
+				liveRef.current = freshLive();
+				return true;
+			}
+			liveRef.current = { placed: true, degraded: false, prefix: live.prefix, expected: after, text: desired };
+			return true;
+		},
+		[actions],
+	);
+
+	const sendPartial = useCallback(
+		async (blob: Blob, run: number, seq: number, chosenLanguage: DictationLanguage, chosenPrompt: string) => {
+			try {
+				const response = await fetch(transcribeUrl(chosenLanguage, chosenPrompt, true), {
+					method: "POST",
+					headers: transcribeHeaders(blob.type),
+					body: blob,
+					signal: AbortSignal.timeout(PARTIAL_TIMEOUT_MS),
+				});
+				if (!response.ok) return;
+				const data: unknown = await response.json().catch(() => undefined);
+				if (!aliveRef.current || runRef.current !== run || !recordingRef.current) return;
+				if (seq !== partialSeqRef.current) return;
+				const text =
+					typeof data === "object" && data !== null && typeof (data as { text?: unknown }).text === "string"
+						? (data as { text: string }).text.trim()
+						: undefined;
+				if (text === undefined) return;
+				if (!liveUpdate(text)) setPreview(text);
+			} catch {
+				// Partial transcriptions are previews: a failure keeps what is shown and never interrupts recording.
+			} finally {
+				if (runRef.current === run) partialInFlightRef.current = false;
+			}
+		},
+		[liveUpdate],
+	);
+
+	// While recording, re-transcribe the whole recording every PARTIAL_STEP_MS and put the revision in the field.
+	useEffect(() => {
+		if (phase !== "recording") return;
+		const run = runRef.current;
+		const timer = setInterval(() => {
+			if (!aliveRef.current || runRef.current !== run || !recordingRef.current) return;
+			if (partialInFlightRef.current) return;
+			const chunks = chunksRef.current;
+			if (chunks.length <= partialSentRef.current) return;
+			if (performance.now() - startedAtRef.current > PARTIAL_MAX_MS) return;
+			partialInFlightRef.current = true;
+			partialSentRef.current = chunks.length;
+			const seq = ++partialSeqRef.current;
+			void sendPartial(new Blob(chunks, { type: mimeRef.current }), run, seq, language, prompt);
+		}, PARTIAL_STEP_MS);
+		return () => clearInterval(timer);
+	}, [phase, language, prompt, sendPartial]);
+
 	async function send(blob: Blob, chosenLanguage: DictationLanguage, chosenPrompt: string, run: number) {
 		if (!isCurrent(run)) return;
 		if (blob.size === 0) {
+			setPreview("");
 			setPhase("idle");
 			return;
 		}
-		const params = new URLSearchParams();
-		if (chosenLanguage !== "auto") params.set("language", chosenLanguage);
-		if (chosenPrompt !== "") params.set("prompt", chosenPrompt);
-		const query = params.toString();
-		const url = `/x/voice-dictation/transcribe${query === "" ? "" : `?${query}`}`;
+		const url = transcribeUrl(chosenLanguage, chosenPrompt, false);
 		try {
-			// The page signs in with a token kept in localStorage (no cookie): routes need it as a bearer.
-			const token = localStorage.getItem(SIGN_IN_STORAGE);
-			const headers: Record<string, string> = {
-				"content-type": blob.type === "" ? "audio/webm" : blob.type,
-			};
-			if (token !== null) headers.authorization = `Bearer ${token}`;
 			const response = await fetch(url, {
 				method: "POST",
-				headers,
+				headers: transcribeHeaders(blob.type),
 				body: blob,
 				signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
 			});
 			if (!isCurrent(run)) return;
 			if (!response.ok) {
 				const body = await response.text().catch(() => "");
+				setPreview("");
 				setError({ kind: "transcribe", detail: failureDetail(response.status, body) });
 				setPhase("idle");
 				return;
@@ -177,17 +305,17 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 					? (data as { text: string }).text.trim()
 					: undefined;
 			if (text === undefined) {
+				setPreview("");
 				setError({ kind: "transcribe", detail: `HTTP ${response.status}: invalid response` });
 				setPhase("idle");
 				return;
 			}
+			setPreview("");
 			setPhase("idle");
-			if (text !== "") {
-				insert(`${text} `);
-				focus();
-			}
+			settle(text);
 		} catch (error) {
 			if (!isCurrent(run)) return;
+			setPreview("");
 			setError({ kind: "transcribe", detail: errorName(error) });
 			setPhase("idle");
 		}
@@ -247,8 +375,16 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 			return;
 		}
 		chunksRef.current = [];
+		mimeRef.current = mimeType;
+		recordingRef.current = false;
+		partialSeqRef.current = 0;
+		partialInFlightRef.current = false;
+		partialSentRef.current = 0;
+		startedAtRef.current = performance.now();
+		liveRef.current = freshLive();
+		setPreview("");
 		recorder.ondataavailable = (event) => {
-			chunksRef.current.push(event.data);
+			if (event.data.size > 0) chunksRef.current.push(event.data);
 		};
 		recorder.onstop = () => {
 			if (recorderRef.current === recorder) recorderRef.current = null;
@@ -260,13 +396,15 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 		recorder.onerror = () => {
 			if (!isCurrent(run)) return;
 			if (recorderRef.current === recorder) recorderRef.current = null;
+			recordingRef.current = false;
 			releaseStream();
+			setPreview("");
 			setError({ kind: "transcribe" });
 			setPhase("idle");
 		};
 		recorderRef.current = recorder;
 		try {
-			recorder.start();
+			recorder.start(CHUNK_MS);
 		} catch {
 			recorderRef.current = null;
 			releaseStream();
@@ -281,6 +419,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 			releaseStream();
 			return;
 		}
+		recordingRef.current = true;
 		setPhase("recording");
 	}
 
@@ -344,6 +483,11 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 					{t("elapsedSeconds", elapsed)}
 				</span>
 			)}
+			{(phase === "recording" || phase === "transcribing") && preview !== "" && (
+				<span data-dictate-preview="" aria-live="polite" title={preview}>
+					{previewTail(preview)}
+				</span>
+			)}
 			{error !== undefined && (
 				<span data-dictate-error="" role="alert">
 					<span>{t(ERROR_MESSAGES[error.kind])}</span>
@@ -352,6 +496,78 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 			)}
 		</>
 	);
+}
+
+/** The transcribe route's URL for a language, a prompt and whether it is a partial preview. */
+function transcribeUrl(language: DictationLanguage, prompt: string, partial: boolean): string {
+	const params = new URLSearchParams();
+	if (language !== "auto") params.set("language", language);
+	if (prompt !== "") params.set("prompt", prompt);
+	if (partial) params.set("partial", "1");
+	const query = params.toString();
+	return `/x/voice-dictation/transcribe${query === "" ? "" : `?${query}`}`;
+}
+
+/** The transcribe route's headers: the audio type and the page's bearer token (kept in localStorage, no cookie). */
+function transcribeHeaders(type: string): Record<string, string> {
+	const headers: Record<string, string> = { "content-type": type === "" ? "audio/webm" : type };
+	const token = localStorage.getItem(SIGN_IN_STORAGE);
+	if (token !== null) headers.authorization = `Bearer ${token}`;
+	return headers;
+}
+
+/**
+ * Puts the final transcript into the field after the live one: replaces the live text (undoing its last insert) when
+ * the person didn't touch it, else appends what the live text lacked.
+ */
+function settleWith(
+	actions: ReturnType<typeof Composer.useActions>,
+	live: Live,
+	finalText: string,
+	fallbackInsert: (value: string) => void,
+	focus: () => void,
+): void {
+	if (!live.degraded && live.placed) {
+		const current = JSON.stringify(actions.getValue());
+		if (current === live.expected) {
+			if (finalText !== live.text) {
+				actions.undo();
+				if (JSON.stringify(actions.getValue()) === live.prefix) {
+					if (finalText !== "") actions.insert(finalText, { space: true });
+				} else {
+					actions.redo();
+				}
+			}
+			if (finalText !== "") focus();
+			return;
+		}
+		const remainder = tokensOf(finalText).slice(tokensOf(live.text).length);
+		if (remainder.length > 0) {
+			fallbackInsert(`${remainder.join(" ")} `);
+			focus();
+		}
+		return;
+	}
+	if (finalText !== "") {
+		fallbackInsert(`${finalText} `);
+		focus();
+	}
+}
+
+/** The words of a transcript, whitespace-split (punctuation stays on its word). */
+export function tokensOf(text: string): string[] {
+	return text
+		.trim()
+		.split(/\s+/)
+		.filter((word) => word !== "");
+}
+
+/** The tail of a live preview, cut to the last whole words that fit beside the button. */
+export function previewTail(text: string, max = 64): string {
+	const trimmed = text.trim();
+	if (trimmed.length <= max) return trimmed;
+	const tail = trimmed.slice(trimmed.length - max).replace(/^\S*\s/, "");
+	return `…${tail === "" ? trimmed.slice(trimmed.length - max) : tail}`;
 }
 
 /** The browser's short name for a failed request (e.g. `NotAllowedError`, `NotFoundError`). */

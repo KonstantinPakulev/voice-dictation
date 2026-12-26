@@ -1,6 +1,6 @@
 # Voice dictation
 
-Dictate into the composer: records the microphone, transcribes with a local Speaches (faster-whisper) server, and inserts the text at the caret. A dictation button sits beside Send in every composer.
+Dictate into the composer: records the microphone, transcribes with a local Speaches (faster-whisper) server, and puts the text into the composer field. A dictation button sits beside Send in every composer. While recording, the page re-transcribes the growing recording every ~1.2 s and shows each revision in the field (replacing its own last insert); stopping settles the final transcript in place, ready to edit.
 
 ## Configuration
 
@@ -19,8 +19,16 @@ Both fields are optional; the defaults are shown above. The file is read again o
 
 In your own preferences:
 
-- **Dictation language** — `ru` (default), `en`, or `auto` to let Speaches detect it.
+- **Dictation language** — `en` (default), `ru`, or `auto` to let Speaches detect it. With a fixed language Whisper bends speech in another language into that one (e.g. Russian speech with `en` comes out translated to English).
 - **Vocabulary hint** — up to 500 characters of names or terms sent as the transcription prompt.
+
+## Limitations
+
+- **Microphone needs a secure context**: Pi must be opened over HTTPS (e.g. a tailnet `https://<node>.ts.net` name, or localhost).
+- **Live updates use the whole recording**: every ~1.2 s the full audio so far is re-transcribed, so updates slow down on long dictations; past 60 s of recording they pause and only the final pass fills in the rest. Recordings stop by themselves at 120 s.
+- **Live text is replaced, not edited in place**: the button rises on the composer's own `insert` and `undo` actions, so if you edit the field while recording, live updates stop touching the field and fall back to the preview line beside the button; the final pass then appends what the live text lacked.
+- **Size cap**: up to 25 MiB of audio per request (the server answers 413 above that).
+- **One request at a time**: partials skip when a transcription request is still running, and run only while the tab is recording.
 
 ## Develop
 

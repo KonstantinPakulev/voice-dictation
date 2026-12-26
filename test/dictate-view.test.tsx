@@ -1,13 +1,28 @@
 // The composer's dictate button on page stand-ins: it renders, records and posts to the transcribe route, inserts the
-// text with a space, and shows a short inline error when the microphone or transcription fails.
+// text with a space, shows a short inline error when the microphone or transcription fails, and puts the live
+// transcript into the composer field while recording, replacing it as hypotheses change.
 
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { Composer } from "@earendil-works/elanor-react";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/pi-roam/v1";
 import { type PageStandIns, pageStandIns } from "@earendil-works/pi-roam/v1/testing/page";
 import type { ComposerButtonProps } from "@earendil-works/pi-roam/v1/web/transcript";
 import { waitFor } from "@testing-library/dom";
-import voiceDictationWeb, { Dictate } from "../web.tsx";
+import voiceDictationWeb, { Dictate, previewTail, tokensOf } from "../web.tsx";
+
+type Actions = ReturnType<typeof Composer.useActions>;
+
+let capturedActions: Actions | undefined;
+
+function Capture() {
+	capturedActions = Composer.useActions();
+	return null;
+}
+
+function toText(value: readonly unknown[]): string {
+	return value.map((segment) => (typeof segment === "string" ? segment : "")).join("");
+}
 
 class FakeMediaRecorder {
 	static isTypeSupported(type: string): boolean {
@@ -20,6 +35,7 @@ class FakeMediaRecorder {
 	onerror: (() => void) | null = null;
 	constructor(_stream: unknown, options?: { readonly mimeType?: string }) {
 		this.mimeType = options?.mimeType ?? "";
+		lastRecorder = this;
 	}
 	start(): void {
 		this.state = "recording";
@@ -30,13 +46,20 @@ class FakeMediaRecorder {
 		this.ondataavailable?.({ data: new Blob(["recorded"], { type: this.mimeType }) });
 		this.onstop?.();
 	}
+	emit(): void {
+		this.ondataavailable?.({ data: new Blob(["chunk"], { type: this.mimeType }) });
+	}
 }
+
+let lastRecorder: FakeMediaRecorder | undefined;
 
 type FetchCall = { readonly url: string; readonly init: RequestInit };
 
 function stopTrack(): void {
 	tracksStopped += 1;
 }
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 let page: PageStandIns;
 let originalFetch: typeof fetch;
@@ -54,6 +77,8 @@ const where = {} as ComposerButtonProps["where"];
 beforeEach(async () => {
 	originalFetch = globalThis.fetch;
 	originalMediaRecorder = (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+	capturedActions = undefined;
+	lastRecorder = undefined;
 	fetchCalls = [];
 	inserted = [];
 	focused = 0;
@@ -98,17 +123,22 @@ afterEach(async () => {
 
 function renderDictate() {
 	page.render(
-		<Dictate
-			focus={() => {
-				focused += 1;
-			}}
-			insert={(value) => {
-				if (typeof value === "string") inserted.push(value);
-			}}
-			where={where}
-		/>,
+		<Composer.Root toText={toText}>
+			<Capture />
+			<Dictate
+				focus={() => {
+					focused += 1;
+				}}
+				insert={(value) => {
+					if (typeof value === "string") inserted.push(value);
+				}}
+				where={where}
+			/>
+		</Composer.Root>,
 	);
 }
+
+const composerText = () => toText((capturedActions?.getValue() ?? []) as readonly unknown[]).trim();
 
 describe("the dictate composer button", () => {
 	it("renders an accessible dictate button", async () => {
@@ -131,13 +161,45 @@ describe("the dictate composer button", () => {
 		assert.equal(tracksStopped, 1);
 		assert.equal(fetchCalls.length, 1);
 		const call = fetchCalls[0]!;
-		assert.equal(call.url, "/x/voice-dictation/transcribe?language=ru");
+		assert.equal(call.url, "/x/voice-dictation/transcribe?language=en");
 		assert.equal(call.init.method, "POST");
 		assert.deepEqual(call.init.headers, { "content-type": "audio/webm;codecs=opus" });
 		assert.ok(call.init.body instanceof Blob);
 		assert.equal((call.init.body as Blob).type, "audio/webm;codecs=opus");
 		assert.ok(call.init.signal instanceof AbortSignal);
 		await page.screen.findByRole("button", { name: "Dictate" });
+		assert.deepEqual(page.errors, []);
+	});
+
+	it("shows the live transcript in the field while recording, revising it and replacing it with the final text", async () => {
+		const answers = ["Hello", "Hello, this is", "Hello, this is a test."];
+		fetchAnswer = () =>
+			Promise.resolve({
+				ok: true,
+				status: 200,
+				json: async () => ({ text: answers.shift() ?? "" }),
+			} as Response);
+		renderDictate();
+		await page.user.click(await page.screen.findByRole("button", { name: "Dictate" }));
+		await page.screen.findByRole("button", { name: "Stop dictating" });
+		assert.ok(lastRecorder !== undefined);
+		lastRecorder.emit();
+		await sleep(1400);
+		assert.equal(fetchCalls.length, 1);
+		assert.match(fetchCalls[0]!.url, /partial=1/);
+		assert.equal(composerText(), "Hello");
+		assert.deepEqual(inserted, []);
+
+		lastRecorder.emit();
+		await sleep(1400);
+		assert.equal(fetchCalls.length, 2);
+		assert.equal(composerText(), "Hello, this is");
+
+		await page.user.click(await page.screen.findByRole("button", { name: "Stop dictating" }));
+		await waitFor(() => assert.equal(composerText(), "Hello, this is a test."));
+		assert.equal(fetchCalls.length, 3);
+		assert.doesNotMatch(fetchCalls[2]!.url, /partial=1/);
+		assert.deepEqual(inserted, []);
 		assert.deepEqual(page.errors, []);
 	});
 
@@ -171,5 +233,11 @@ describe("the dictate composer button", () => {
 		assert.equal(inserted.length, 0);
 		await page.screen.findByRole("button", { name: "Dictate" });
 		assert.deepEqual(page.errors, []);
+	});
+
+	it("splits a transcript into words and cuts a preview tail", () => {
+		assert.deepEqual(tokensOf("  Hello, world.  "), ["Hello,", "world."]);
+		assert.equal(previewTail("  hello there  "), "hello there");
+		assert.equal(previewTail("one two three four", 12), "…three four");
 	});
 });
