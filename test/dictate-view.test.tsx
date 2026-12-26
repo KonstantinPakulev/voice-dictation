@@ -71,6 +71,7 @@ let tracksStopped: number;
 let getUserMedia: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
 let constraintsSeen: MediaStreamConstraints[];
 let fetchAnswer: () => Promise<Response>;
+let submitted: string[];
 
 const where = {} as ComposerButtonProps["where"];
 
@@ -81,6 +82,7 @@ beforeEach(async () => {
 	lastRecorder = undefined;
 	fetchCalls = [];
 	inserted = [];
+	submitted = [];
 	focused = 0;
 	tracksStopped = 0;
 	constraintsSeen = [];
@@ -123,18 +125,24 @@ afterEach(async () => {
 
 function renderDictate() {
 	page.render(
-		<Composer.Root toText={toText}>
-			<Capture />
-			<Dictate
-				focus={() => {
-					focused += 1;
-				}}
-				insert={(value) => {
-					if (typeof value === "string") inserted.push(value);
-				}}
-				where={where}
-			/>
-		</Composer.Root>,
+		<div data-composer="">
+			<Composer.Root toText={toText} onSubmit={(value) => submitted.push(toText(value as readonly unknown[]))}>
+				<Capture />
+				<Composer.Prompt placeholder="message" />
+				<Dictate
+					focus={() => {
+						focused += 1;
+					}}
+					insert={(value) => {
+						if (typeof value === "string") inserted.push(value);
+					}}
+					where={where}
+				/>
+			</Composer.Root>
+			<button type="button" data-composer-send="">
+				Send
+			</button>
+		</div>,
 	);
 }
 
@@ -155,8 +163,7 @@ describe("the dictate composer button", () => {
 		assert.equal(tracksStopped, 0);
 
 		await page.user.click(await page.screen.findByRole("button", { name: "Stop dictating" }));
-		await waitFor(() => assert.equal(inserted.length, 1));
-		assert.equal(inserted[0], "hello world ");
+		await waitFor(() => assert.equal(composerText(), "hello world"));
 		assert.equal(focused, 1);
 		assert.equal(tracksStopped, 1);
 		assert.equal(fetchCalls.length, 1);
@@ -169,6 +176,15 @@ describe("the dictate composer button", () => {
 		assert.ok(call.init.signal instanceof AbortSignal);
 		await page.screen.findByRole("button", { name: "Dictate" });
 		assert.deepEqual(page.errors, []);
+	});
+
+	it("puts the focus into the field at its end when recording starts", async () => {
+		renderDictate();
+		await page.user.click(await page.screen.findByRole("button", { name: "Dictate" }));
+		await page.screen.findByRole("button", { name: "Stop dictating" });
+		assert.equal(document.activeElement?.getAttribute("contenteditable"), "true");
+		await page.user.click(await page.screen.findByRole("button", { name: "Stop dictating" }));
+		await waitFor(() => assert.equal(composerText(), "hello world"));
 	});
 
 	it("shows the live transcript in the field while recording, revising it and replacing it with the final text", async () => {
@@ -188,7 +204,6 @@ describe("the dictate composer button", () => {
 		assert.equal(fetchCalls.length, 1);
 		assert.match(fetchCalls[0]!.url, /partial=1/);
 		assert.equal(composerText(), "Hello");
-		assert.deepEqual(inserted, []);
 
 		lastRecorder.emit();
 		await sleep(1400);
@@ -199,7 +214,49 @@ describe("the dictate composer button", () => {
 		await waitFor(() => assert.equal(composerText(), "Hello, this is a test."));
 		assert.equal(fetchCalls.length, 3);
 		assert.doesNotMatch(fetchCalls[2]!.url, /partial=1/);
-		assert.deepEqual(inserted, []);
+		assert.deepEqual(page.errors, []);
+	});
+
+	it("sends on plain Enter and keeps Shift+Enter as a line break", async () => {
+		renderDictate();
+		const field = await page.screen.findByRole("textbox");
+		capturedActions?.insert("hello", { space: true });
+		field.dispatchEvent(
+			new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, bubbles: true, cancelable: true }),
+		);
+		await sleep(20);
+		assert.equal(submitted.length, 0);
+		field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		await waitFor(() => assert.equal(submitted.length, 1));
+		assert.equal(submitted[0], "hello");
+		assert.deepEqual(page.errors, []);
+	});
+
+	it("stops recording and sends on plain Enter while dictating", async () => {
+		fetchAnswer = () =>
+			Promise.resolve({ ok: true, status: 200, json: async () => ({ text: "Final words" }) } as Response);
+		renderDictate();
+		await page.user.click(await page.screen.findByRole("button", { name: "Dictate" }));
+		await page.screen.findByRole("button", { name: "Stop dictating" });
+		await sleep(20);
+		const field = await page.screen.findByRole("textbox");
+		field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		await page.screen.findByRole("button", { name: "Dictate" });
+		await waitFor(() => assert.equal(submitted.length, 1));
+		assert.equal(submitted[0], "Final words");
+		assert.deepEqual(page.errors, []);
+	});
+
+	it("stops recording and sends the final transcript when Send is pressed while dictating", async () => {
+		fetchAnswer = () =>
+			Promise.resolve({ ok: true, status: 200, json: async () => ({ text: "Final words" }) } as Response);
+		renderDictate();
+		await page.user.click(await page.screen.findByRole("button", { name: "Dictate" }));
+		await page.screen.findByRole("button", { name: "Stop dictating" });
+		await page.user.click(page.screen.getByRole("button", { name: "Send" }));
+		await page.screen.findByRole("button", { name: "Dictate" });
+		await waitFor(() => assert.equal(submitted.length, 1));
+		assert.equal(submitted[0], "Final words");
 		assert.deepEqual(page.errors, []);
 	});
 
@@ -218,7 +275,7 @@ describe("the dictate composer button", () => {
 		await page.screen.findByRole("button", { name: "Stop dictating" });
 		assert.equal(page.screen.queryByText("Couldn't use the microphone."), null);
 		await page.user.click(await page.screen.findByRole("button", { name: "Stop dictating" }));
-		await waitFor(() => assert.equal(inserted.length, 1));
+		await waitFor(() => assert.equal(composerText(), "hello world"));
 		assert.deepEqual(page.errors, []);
 	});
 
@@ -230,7 +287,7 @@ describe("the dictate composer button", () => {
 		await page.screen.findByRole("button", { name: "Stop dictating" });
 		await page.user.click(await page.screen.findByRole("button", { name: "Stop dictating" }));
 		await page.screen.findByText("Transcription failed.");
-		assert.equal(inserted.length, 0);
+		assert.equal(composerText(), "");
 		await page.screen.findByRole("button", { name: "Dictate" });
 		assert.deepEqual(page.errors, []);
 	});

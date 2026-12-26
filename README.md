@@ -22,6 +22,12 @@ In your own preferences:
 - **Dictation language** — `en` (default), `ru`, or `auto` to let Speaches detect it. With a fixed language Whisper bends speech in another language into that one (e.g. Russian speech with `en` comes out translated to English).
 - **Vocabulary hint** — up to 500 characters of names or terms sent as the transcription prompt.
 
+## Sending and shortcuts
+
+- While dictating, the caret is put at the end of the composer field; live text lands there.
+- In the composer this plugin adds to, plain Enter sends and Shift+Enter inserts a line break (suggestion picks still take Enter first).
+- While recording or transcribing, Enter, Ctrl/⌘+Enter or the Send button stop the recording and send once the final transcript is in.
+
 ## Limitations
 
 - **Microphone needs a secure context**: Pi must be opened over HTTPS (e.g. a tailnet `https://<node>.ts.net` name, or localhost).

@@ -75,7 +75,7 @@ export default defineFacet((_host, self) => {
 });
 
 /** The composer's dictate button: records, transcribes and inserts the text at the caret. */
-export function Dictate({ insert, focus }: ComposerButtonProps) {
+export function Dictate({ focus }: ComposerButtonProps) {
 	const { t } = useMessages(messages);
 	const [language] = usePreference(LanguagePreference);
 	const [prompt] = usePreference(PromptPreference);
@@ -93,6 +93,8 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 	const partialSentRef = useRef(0);
 	const startedAtRef = useRef(0);
 	const liveRef = useRef<Live>(freshLive());
+	const rootRef = useRef<HTMLSpanElement | null>(null);
+	const pendingSendRef = useRef(false);
 	const actions = Composer.useActions();
 	const runRef = useRef(0);
 	const aliveRef = useRef(true);
@@ -130,6 +132,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 			releaseStream();
 			chunksRef.current = [];
 			liveRef.current = freshLive();
+			pendingSendRef.current = false;
 		};
 	}, [clearRecorder, releaseStream]);
 
@@ -151,6 +154,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 			recorderRef.current = null;
 			releaseStream();
 			setPreview("");
+			pendingSendRef.current = false;
 			setPhase("idle");
 			return;
 		}
@@ -162,6 +166,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 			recorderRef.current = null;
 			releaseStream();
 			setPreview("");
+			pendingSendRef.current = false;
 			setError({ kind: "transcribe" });
 			setPhase("idle");
 		}
@@ -173,13 +178,65 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 		return () => clearTimeout(timer);
 	}, [phase, stopRecording]);
 
+	// While dictating, Enter or Mod+Enter (or a click on Send) stops the recording and sends once the final text is in.
+	useEffect(() => {
+		if (phase !== "recording" && phase !== "transcribing") return;
+		const inComposer = (target: EventTarget | null): Element | undefined => {
+			if (!(target instanceof Element)) return undefined;
+			const area = rootRef.current?.closest("[data-composer]");
+			if (area === null || area === undefined || !area.contains(target)) return undefined;
+			return area;
+		};
+		const onClick = (event: MouseEvent) => {
+			const area = inComposer(event.target);
+			if (area === undefined || !(event.target instanceof Element)) return;
+			if (event.target.closest("[data-composer-send]") === null) return;
+			event.preventDefault();
+			event.stopPropagation();
+			pendingSendRef.current = true;
+			if (phase === "recording") stopRecording();
+		};
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing) return;
+			if (inComposer(event.target) === undefined) return;
+			event.preventDefault();
+			event.stopPropagation();
+			pendingSendRef.current = true;
+			if (phase === "recording") stopRecording();
+		};
+		document.addEventListener("click", onClick, true);
+		document.addEventListener("keydown", onKeyDown, true);
+		return () => {
+			document.removeEventListener("click", onClick, true);
+			document.removeEventListener("keydown", onKeyDown, true);
+		};
+	}, [phase, stopRecording]);
+
+	// In this composer plain Enter sends and Shift+Enter keeps the line break; after the editor's own handlers (Enter
+	// picking a suggestion item consumes the press first, its default prevented).
+	useEffect(() => {
+		const onEnter = (event: KeyboardEvent) => {
+			if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+			if (event.isComposing || event.defaultPrevented) return;
+			if (phase !== "idle") return;
+			if (!(event.target instanceof Element)) return;
+			const area = rootRef.current?.closest("[data-composer]");
+			if (area === null || area === undefined || !area.contains(event.target)) return;
+			if (event.target.closest("[data-composer-field]") === null) return;
+			event.preventDefault();
+			if (actions.getValue().length > 0) actions.submit();
+		};
+		document.addEventListener("keydown", onEnter);
+		return () => document.removeEventListener("keydown", onEnter);
+	}, [actions, phase]);
+
 	const isCurrent = (run: number) => aliveRef.current && runRef.current === run;
 
 	/** Puts the final transcript into the field after the live one. */
 	function settle(finalText: string) {
 		const live = liveRef.current;
 		liveRef.current = freshLive();
-		settleWith(actions, live, finalText, insert, focus);
+		settleWith(actions, live, finalText, focus);
 	}
 
 	/**
@@ -279,6 +336,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 		if (!isCurrent(run)) return;
 		if (blob.size === 0) {
 			setPreview("");
+			pendingSendRef.current = false;
 			setPhase("idle");
 			return;
 		}
@@ -294,6 +352,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 			if (!response.ok) {
 				const body = await response.text().catch(() => "");
 				setPreview("");
+				pendingSendRef.current = false;
 				setError({ kind: "transcribe", detail: failureDetail(response.status, body) });
 				setPhase("idle");
 				return;
@@ -306,6 +365,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 					: undefined;
 			if (text === undefined) {
 				setPreview("");
+				pendingSendRef.current = false;
 				setError({ kind: "transcribe", detail: `HTTP ${response.status}: invalid response` });
 				setPhase("idle");
 				return;
@@ -313,9 +373,13 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 			setPreview("");
 			setPhase("idle");
 			settle(text);
+			const sendNow = pendingSendRef.current;
+			pendingSendRef.current = false;
+			if (sendNow && actions.getValue().length > 0) actions.submit();
 		} catch (error) {
 			if (!isCurrent(run)) return;
 			setPreview("");
+			pendingSendRef.current = false;
 			setError({ kind: "transcribe", detail: errorName(error) });
 			setPhase("idle");
 		}
@@ -324,6 +388,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 	async function begin() {
 		if (phase !== "idle") return;
 		setError(undefined);
+		pendingSendRef.current = false;
 		const run = ++runRef.current;
 		setPhase("requesting");
 		const media = navigator.mediaDevices;
@@ -420,6 +485,8 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 			return;
 		}
 		recordingRef.current = true;
+		// Put the caret in the field, at its end, so live text lands there and typing works.
+		actions.focus({ at: "end" });
 		setPhase("recording");
 	}
 
@@ -428,7 +495,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 	const busy = phase === "requesting" || phase === "transcribing";
 
 	return (
-		<>
+		<span ref={rootRef} data-dictate-root="">
 			<IconButton
 				aria-label={label}
 				data-dictate=""
@@ -494,7 +561,7 @@ export function Dictate({ insert, focus }: ComposerButtonProps) {
 					{error.detail === undefined ? null : <span data-dictate-detail=""> ({error.detail})</span>}
 				</span>
 			)}
-		</>
+		</span>
 	);
 }
 
@@ -524,32 +591,31 @@ function settleWith(
 	actions: ReturnType<typeof Composer.useActions>,
 	live: Live,
 	finalText: string,
-	fallbackInsert: (value: string) => void,
 	focus: () => void,
 ): void {
+	const put = (text: string) => {
+		if (text !== "") actions.insert(text, { space: true });
+	};
 	if (!live.degraded && live.placed) {
 		const current = JSON.stringify(actions.getValue());
 		if (current === live.expected) {
 			if (finalText !== live.text) {
 				actions.undo();
-				if (JSON.stringify(actions.getValue()) === live.prefix) {
-					if (finalText !== "") actions.insert(finalText, { space: true });
-				} else {
-					actions.redo();
-				}
+				if (JSON.stringify(actions.getValue()) === live.prefix) put(finalText);
+				else actions.redo();
 			}
 			if (finalText !== "") focus();
 			return;
 		}
 		const remainder = tokensOf(finalText).slice(tokensOf(live.text).length);
 		if (remainder.length > 0) {
-			fallbackInsert(`${remainder.join(" ")} `);
+			put(remainder.join(" "));
 			focus();
 		}
 		return;
 	}
 	if (finalText !== "") {
-		fallbackInsert(`${finalText} `);
+		put(finalText);
 		focus();
 	}
 }
