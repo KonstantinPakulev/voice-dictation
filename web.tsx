@@ -2,7 +2,16 @@
 
 import { Composer, IconButton } from "@earendil-works/elanor-react";
 import { defineFacet, SIGN_IN_STORAGE } from "@earendil-works/pi-roam/v1";
-import { ErrorLine, StopCircleIcon, useAction, useMessages, ValueRow } from "@earendil-works/pi-roam/v1/web";
+import {
+	type Command,
+	command,
+	ErrorLine,
+	StopCircleIcon,
+	useAction,
+	useCommand,
+	useMessages,
+	ValueRow,
+} from "@earendil-works/pi-roam/v1/web";
 import {
 	PreferenceChoice,
 	type PreferenceControlProps,
@@ -52,12 +61,24 @@ const ERROR_MESSAGES: Readonly<Record<ErrorKind, "errorMicrophone" | "errorRecor
 	transcribe: "errorTranscribe",
 };
 
+/** The command that toggles dictation (in ⌘K, and on Option+Space on Apple devices, Ctrl+Alt+Space elsewhere). */
+export const ToggleDictation: Command = {
+	id: voiceDictationPlugin.id("toggle"),
+	title: messages.message("commandTitle"),
+	searchTerms: [messages.message("commandSearch")],
+	keys: [
+		{ key: "alt+[Space]", platform: "mac" },
+		{ key: "ctrl+alt+[Space]", platform: "other" },
+	],
+};
+
 export default defineFacet((_host, self) => {
 	composerPart(self, {
 		slot: "controls",
 		part: voiceDictationPlugin.id("dictate"),
 		component: Dictate,
 	});
+	command(self, ToggleDictation);
 	preferenceView(self, {
 		preference: LanguagePreference,
 		title: messages.message("languageTitle"),
@@ -212,13 +233,6 @@ export function Dictate({ focus }: ComposerButtonProps) {
 		};
 	}, [phase, stopRecording]);
 
-	// Keep the caret in the field at its end while recording: put it there once the recording phase rendered, and
-	// again after each live insert (the editor's own insert follows the editor's caret).
-	useEffect(() => {
-		if (phase !== "recording") return;
-		actions.focus({ at: "end" });
-	}, [phase, actions]);
-
 	// In this composer plain Enter sends and Shift+Enter keeps the line break; after the editor's own handlers (Enter
 	// picking a suggestion item consumes the press first, its default prevented).
 	useEffect(() => {
@@ -261,7 +275,6 @@ export function Dictate({ focus }: ComposerButtonProps) {
 			if (!live.placed) {
 				if (desired === "") return true;
 				actions.insert(desired, { space: true });
-				actions.focus({ at: "end" });
 				const after = snapshot();
 				if (after === current) return true;
 				liveRef.current = { placed: true, degraded: false, prefix: current, expected: after, text: desired };
@@ -283,7 +296,6 @@ export function Dictate({ focus }: ComposerButtonProps) {
 				return true;
 			}
 			actions.insert(desired, { space: true });
-			actions.focus({ at: "end" });
 			const after = snapshot();
 			if (after === live.prefix) {
 				liveRef.current = freshLive();
@@ -498,6 +510,11 @@ export function Dictate({ focus }: ComposerButtonProps) {
 		actions.focus({ at: "end" });
 		setPhase("recording");
 	}
+
+	useCommand(ToggleDictation, () => {
+		if (phase === "recording") stopRecording();
+		else if (phase === "idle") void begin();
+	});
 
 	const label =
 		phase === "recording" ? t("dictateStop") : phase === "transcribing" ? t("dictateTranscribing") : t("dictate");

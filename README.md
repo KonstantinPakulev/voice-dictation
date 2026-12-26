@@ -27,6 +27,7 @@ In your own preferences:
 - While dictating, the caret is put at the end of the composer field; live text lands there.
 - In the composer this plugin adds to, plain Enter sends and Shift+Enter inserts a line break (suggestion picks still take Enter first).
 - While recording or transcribing, Enter, Ctrl/⌘+Enter or the Send button stop the recording and send once the final transcript is in.
+- Shortcut: the command **Start or stop dictation** (also in ⌘K): Option+Space on Apple devices, Ctrl+Alt+Space elsewhere; rebindable in Settings → Keyboard shortcuts (the Space bar is bound by key code, since Option+Space types a non-breaking space on Apple platforms).
 
 ## Limitations
 

@@ -20,6 +20,8 @@ export const messages = voiceDictationPlugin.messages({
 		promptTitle: "Vocabulary hint",
 		promptDescription: "Words or names the transcriber should expect",
 		promptPlaceholder: "Names, terms, …",
+		commandTitle: "Start or stop dictation",
+		commandSearch: "Record, voice, microphone, speech",
 	},
 	de: {
 		dictate: "Diktieren",
@@ -38,5 +40,7 @@ export const messages = voiceDictationPlugin.messages({
 		promptTitle: "Wortschatz-Hinweis",
 		promptDescription: "Wörter oder Namen, die der Transkribierer erwarten soll",
 		promptPlaceholder: "Namen, Begriffe, …",
+		commandTitle: "Diktat starten oder beenden",
+		commandSearch: "Aufnehmen, Stimme, Mikrofon, Sprache",
 	},
 });

@@ -9,7 +9,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/pi-roam/v1";
 import { type PageStandIns, pageStandIns } from "@earendil-works/pi-roam/v1/testing/page";
 import type { ComposerButtonProps } from "@earendil-works/pi-roam/v1/web/transcript";
 import { waitFor } from "@testing-library/dom";
-import voiceDictationWeb, { Dictate, previewTail, tokensOf } from "../web.tsx";
+import voiceDictationWeb, { Dictate, previewTail, ToggleDictation, tokensOf } from "../web.tsx";
 
 type Actions = ReturnType<typeof Composer.useActions>;
 
@@ -296,5 +296,9 @@ describe("the dictate composer button", () => {
 		assert.deepEqual(tokensOf("  Hello, world.  "), ["Hello,", "world."]);
 		assert.equal(previewTail("  hello there  "), "hello there");
 		assert.equal(previewTail("one two three four", 12), "…three four");
+		assert.deepEqual(ToggleDictation.keys, [
+			{ key: "alt+[Space]", platform: "mac" },
+			{ key: "ctrl+alt+[Space]", platform: "other" },
+		]);
 	});
 });
