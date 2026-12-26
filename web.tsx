@@ -1,0 +1,458 @@
+// The voice dictation page facet: the composer's dictate button and the preferences' rows.
+
+import { IconButton } from "@earendil-works/elanor-react";
+import { defineFacet, SIGN_IN_STORAGE } from "@earendil-works/pi-roam/v1";
+import { ErrorLine, StopCircleIcon, useAction, useMessages, ValueRow } from "@earendil-works/pi-roam/v1/web";
+import {
+	PreferenceChoice,
+	type PreferenceControlProps,
+	preferenceView,
+	usePreference,
+} from "@earendil-works/pi-roam/v1/web/preferences";
+import { type ComposerButtonProps, composerPart } from "@earendil-works/pi-roam/v1/web/transcript";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { messages } from "./messages.ts";
+import { voiceDictationPlugin } from "./plugin.ts";
+import { type DictationLanguage, LanguagePreference, PromptPreference } from "./preferences.ts";
+
+/** How long a recording stops itself, in milliseconds. */
+const MAX_RECORDING_MS = 120_000;
+/** How long a transcription request may take, in milliseconds. */
+const TRANSCRIBE_TIMEOUT_MS = 60_000;
+/** The recording formats to try, in order. */
+const RECORDER_MIMES = ["audio/webm;codecs=opus", "audio/mp4"] as const;
+
+type Phase = "idle" | "requesting" | "recording" | "transcribing";
+type ErrorKind = "microphone" | "recorder" | "transcribe";
+type Failure = { readonly kind: ErrorKind; readonly detail?: string };
+
+const ERROR_MESSAGES: Readonly<Record<ErrorKind, "errorMicrophone" | "errorRecorder" | "errorTranscribe">> = {
+	microphone: "errorMicrophone",
+	recorder: "errorRecorder",
+	transcribe: "errorTranscribe",
+};
+
+export default defineFacet((_host, self) => {
+	composerPart(self, {
+		slot: "controls",
+		part: voiceDictationPlugin.id("dictate"),
+		component: Dictate,
+	});
+	preferenceView(self, {
+		preference: LanguagePreference,
+		title: messages.message("languageTitle"),
+		group: messages.message("group"),
+		description: messages.message("languageDescription"),
+		component: LanguagePicker,
+	});
+	preferenceView(self, {
+		preference: PromptPreference,
+		title: messages.message("promptTitle"),
+		group: messages.message("group"),
+		description: messages.message("promptDescription"),
+		component: PromptEditor,
+	});
+});
+
+/** The composer's dictate button: records, transcribes and inserts the text at the caret. */
+export function Dictate({ insert, focus }: ComposerButtonProps) {
+	const { t } = useMessages(messages);
+	const [language] = usePreference(LanguagePreference);
+	const [prompt] = usePreference(PromptPreference);
+	const [phase, setPhase] = useState<Phase>("idle");
+	const [error, setError] = useState<Failure | undefined>(undefined);
+	const [elapsed, setElapsed] = useState(0);
+	const recorderRef = useRef<MediaRecorder | null>(null);
+	const streamRef = useRef<MediaStream | null>(null);
+	const chunksRef = useRef<Blob[]>([]);
+	const runRef = useRef(0);
+	const aliveRef = useRef(true);
+
+	const releaseStream = useCallback(() => {
+		const stream = streamRef.current;
+		streamRef.current = null;
+		if (stream === null) return;
+		for (const track of stream.getTracks()) track.stop();
+	}, []);
+
+	const clearRecorder = useCallback(() => {
+		const recorder = recorderRef.current;
+		recorderRef.current = null;
+		if (recorder === null) return;
+		recorder.ondataavailable = null;
+		recorder.onstop = null;
+		recorder.onerror = null;
+		if (recorder.state !== "inactive") {
+			try {
+				recorder.stop();
+			} catch {
+				// Already stopped or unsupported: nothing to release.
+			}
+		}
+	}, []);
+
+	useEffect(() => {
+		aliveRef.current = true;
+		return () => {
+			aliveRef.current = false;
+			runRef.current += 1;
+			clearRecorder();
+			releaseStream();
+			chunksRef.current = [];
+		};
+	}, [clearRecorder, releaseStream]);
+
+	useEffect(() => {
+		if (phase !== "recording") {
+			setElapsed(0);
+			return;
+		}
+		const timer = setInterval(() => setElapsed((seconds) => seconds + 1), 1000);
+		return () => clearInterval(timer);
+	}, [phase]);
+
+	const stopRecording = useCallback(() => {
+		const recorder = recorderRef.current;
+		if (recorder === null || recorder.state === "inactive") {
+			recorderRef.current = null;
+			releaseStream();
+			setPhase("idle");
+			return;
+		}
+		setPhase("transcribing");
+		try {
+			recorder.stop();
+			releaseStream();
+		} catch {
+			recorderRef.current = null;
+			releaseStream();
+			setError({ kind: "transcribe" });
+			setPhase("idle");
+		}
+	}, [releaseStream]);
+
+	useEffect(() => {
+		if (phase !== "recording") return;
+		const timer = setTimeout(stopRecording, MAX_RECORDING_MS);
+		return () => clearTimeout(timer);
+	}, [phase, stopRecording]);
+
+	const isCurrent = (run: number) => aliveRef.current && runRef.current === run;
+
+	async function send(blob: Blob, chosenLanguage: DictationLanguage, chosenPrompt: string, run: number) {
+		if (!isCurrent(run)) return;
+		if (blob.size === 0) {
+			setPhase("idle");
+			return;
+		}
+		const params = new URLSearchParams();
+		if (chosenLanguage !== "auto") params.set("language", chosenLanguage);
+		if (chosenPrompt !== "") params.set("prompt", chosenPrompt);
+		const query = params.toString();
+		const url = `/x/voice-dictation/transcribe${query === "" ? "" : `?${query}`}`;
+		try {
+			// The page signs in with a token kept in localStorage (no cookie): routes need it as a bearer.
+			const token = localStorage.getItem(SIGN_IN_STORAGE);
+			const headers: Record<string, string> = {
+				"content-type": blob.type === "" ? "audio/webm" : blob.type,
+			};
+			if (token !== null) headers.authorization = `Bearer ${token}`;
+			const response = await fetch(url, {
+				method: "POST",
+				headers,
+				body: blob,
+				signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
+			});
+			if (!isCurrent(run)) return;
+			if (!response.ok) {
+				const body = await response.text().catch(() => "");
+				setError({ kind: "transcribe", detail: failureDetail(response.status, body) });
+				setPhase("idle");
+				return;
+			}
+			const data: unknown = await response.json().catch(() => undefined);
+			if (!isCurrent(run)) return;
+			const text =
+				typeof data === "object" && data !== null && typeof (data as { text?: unknown }).text === "string"
+					? (data as { text: string }).text.trim()
+					: undefined;
+			if (text === undefined) {
+				setError({ kind: "transcribe", detail: `HTTP ${response.status}: invalid response` });
+				setPhase("idle");
+				return;
+			}
+			setPhase("idle");
+			if (text !== "") {
+				insert(`${text} `);
+				focus();
+			}
+		} catch (error) {
+			if (!isCurrent(run)) return;
+			setError({ kind: "transcribe", detail: errorName(error) });
+			setPhase("idle");
+		}
+	}
+
+	async function begin() {
+		if (phase !== "idle") return;
+		setError(undefined);
+		const run = ++runRef.current;
+		setPhase("requesting");
+		const media = navigator.mediaDevices;
+		if (media === undefined || typeof media.getUserMedia !== "function") {
+			setError({
+				kind: "microphone",
+				detail: typeof isSecureContext !== "undefined" && !isSecureContext ? "insecure context" : undefined,
+			});
+			setPhase("idle");
+			return;
+		}
+		if (typeof MediaRecorder === "undefined") {
+			setError({ kind: "recorder" });
+			setPhase("idle");
+			return;
+		}
+		const mimeType = RECORDER_MIMES.find(
+			(type) => typeof MediaRecorder.isTypeSupported === "function" && MediaRecorder.isTypeSupported(type),
+		);
+		if (mimeType === undefined) {
+			setError({ kind: "recorder" });
+			setPhase("idle");
+			return;
+		}
+		let stream: MediaStream;
+		try {
+			stream = await media.getUserMedia({ audio: true });
+		} catch (error) {
+			if (isCurrent(run)) {
+				setError({ kind: "microphone", detail: errorName(error) });
+				setPhase("idle");
+			}
+			return;
+		}
+		if (!isCurrent(run)) {
+			for (const track of stream.getTracks()) track.stop();
+			return;
+		}
+		streamRef.current = stream;
+		let recorder: MediaRecorder;
+		try {
+			recorder = new MediaRecorder(stream, { mimeType });
+		} catch {
+			releaseStream();
+			if (isCurrent(run)) {
+				setError({ kind: "recorder" });
+				setPhase("idle");
+			}
+			return;
+		}
+		chunksRef.current = [];
+		recorder.ondataavailable = (event) => {
+			chunksRef.current.push(event.data);
+		};
+		recorder.onstop = () => {
+			if (recorderRef.current === recorder) recorderRef.current = null;
+			if (!isCurrent(run)) return;
+			const blob = new Blob(chunksRef.current, { type: recorder.mimeType || mimeType });
+			chunksRef.current = [];
+			void send(blob, language, prompt, run);
+		};
+		recorder.onerror = () => {
+			if (!isCurrent(run)) return;
+			if (recorderRef.current === recorder) recorderRef.current = null;
+			releaseStream();
+			setError({ kind: "transcribe" });
+			setPhase("idle");
+		};
+		recorderRef.current = recorder;
+		try {
+			recorder.start();
+		} catch {
+			recorderRef.current = null;
+			releaseStream();
+			if (isCurrent(run)) {
+				setError({ kind: "recorder" });
+				setPhase("idle");
+			}
+			return;
+		}
+		if (!isCurrent(run)) {
+			clearRecorder();
+			releaseStream();
+			return;
+		}
+		setPhase("recording");
+	}
+
+	const label =
+		phase === "recording" ? t("dictateStop") : phase === "transcribing" ? t("dictateTranscribing") : t("dictate");
+	const busy = phase === "requesting" || phase === "transcribing";
+
+	return (
+		<>
+			<IconButton
+				aria-label={label}
+				data-dictate=""
+				data-dictate-state={phase}
+				disabled={busy}
+				hierarchy="tertiary"
+				onClick={() => {
+					if (phase === "idle") void begin();
+					else if (phase === "recording") stopRecording();
+				}}
+				type="button"
+			>
+				{phase === "recording" ? (
+					<>
+						<StopCircleIcon />
+						<svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true" focusable="false" data-dictate-dot="">
+							<circle cx="4" cy="4" r="4" fill="#d93025" />
+						</svg>
+					</>
+				) : phase === "transcribing" ? (
+					<svg
+						width="20"
+						height="20"
+						viewBox="0 0 24 24"
+						aria-hidden="true"
+						focusable="false"
+						data-dictate-spinner=""
+					>
+						<circle
+							cx="12"
+							cy="12"
+							r="8"
+							fill="none"
+							stroke="currentColor"
+							strokeOpacity="0.25"
+							strokeWidth="2"
+						/>
+						<path
+							d="M12 4a8 8 0 0 1 8 8"
+							fill="none"
+							stroke="currentColor"
+							strokeLinecap="round"
+							strokeWidth="2"
+						/>
+					</svg>
+				) : (
+					<MicIcon />
+				)}
+			</IconButton>
+			{phase === "recording" && (
+				<span data-dictate-elapsed="" aria-hidden="true">
+					{t("elapsedSeconds", elapsed)}
+				</span>
+			)}
+			{error !== undefined && (
+				<span data-dictate-error="" role="alert">
+					<span>{t(ERROR_MESSAGES[error.kind])}</span>
+					{error.detail === undefined ? null : <span data-dictate-detail=""> ({error.detail})</span>}
+				</span>
+			)}
+		</>
+	);
+}
+
+/** The browser's short name for a failed request (e.g. `NotAllowedError`, `NotFoundError`). */
+function errorName(error: unknown): string | undefined {
+	if (error instanceof Error && error.name !== "" && error.name !== "Error") return error.name;
+	return undefined;
+}
+
+/** A short reason for a failed transcribe call: the status and the server's `{ error }` text when there is one. */
+function failureDetail(status: number, body: string): string {
+	let reason: string | undefined;
+	try {
+		const parsed: unknown = JSON.parse(body);
+		if (typeof parsed === "object" && parsed !== null && typeof (parsed as { error?: unknown }).error === "string") {
+			reason = (parsed as { error: string }).error;
+		}
+	} catch {
+		reason = undefined;
+	}
+	return reason === undefined || reason === "" ? `HTTP ${status}` : `HTTP ${status}: ${reason.slice(0, 120)}`;
+}
+
+/** A microphone icon in the kit's icon shape (no mic icon is exported from `/v1/web`). */
+function MicIcon() {
+	return (
+		<svg
+			xmlns="http://www.w3.org/2000/svg"
+			width="20"
+			height="20"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="2"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+			aria-hidden="true"
+			focusable="false"
+		>
+			<rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" stroke="none" />
+			<path d="M5 11a7 7 0 0 0 14 0" />
+			<path d="M12 18v3" />
+			<path d="M8 21h8" />
+		</svg>
+	);
+}
+
+function LanguagePicker(named: PreferenceControlProps) {
+	const [language, set] = usePreference(LanguagePreference);
+	const { t } = useMessages(messages);
+	return (
+		<PreferenceChoice
+			{...named}
+			data={{ "data-voice-dictation-language": "" }}
+			value={language}
+			options={[
+				{ value: "auto", label: t("languageAuto") },
+				{ value: "ru", label: t("languageRu") },
+				{ value: "en", label: t("languageEn") },
+			]}
+			onPick={set}
+		/>
+	);
+}
+
+function PromptEditor(named: PreferenceControlProps) {
+	const [prompt, setPrompt] = usePreference(PromptPreference);
+	const { t } = useMessages(messages);
+	const action = useAction();
+	const [draft, setDraft] = useState(prompt);
+	useEffect(() => {
+		setDraft(prompt);
+	}, [prompt]);
+	const save = () => {
+		if (draft === prompt) return;
+		void action.overlap((ctx) => setPrompt(draft, ctx));
+	};
+	return (
+		<>
+			<ValueRow
+				{...named}
+				data={{ "data-voice-dictation-prompt": "" }}
+				control={
+					<input
+						aria-label={named.label}
+						maxLength={500}
+						placeholder={t("promptPlaceholder")}
+						size={30}
+						value={draft}
+						onBlur={save}
+						onChange={(event) => setDraft(event.currentTarget.value)}
+						onKeyDown={(event) => {
+							if (event.key === "Enter") save();
+						}}
+					/>
+				}
+			/>
+			{action.error === undefined ? null : (
+				<li data-voice-dictation-prompt-error="">
+					<ErrorLine text={action.error} />
+				</li>
+			)}
+		</>
+	);
+}
