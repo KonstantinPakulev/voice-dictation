@@ -198,7 +198,7 @@ export function Dictate({ focus }: ComposerButtonProps) {
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing) return;
-			if (inComposer(event.target) === undefined) return;
+			// While dictating, Enter anywhere in the page stops the recording and sends: focus may have left the field.
 			event.preventDefault();
 			event.stopPropagation();
 			pendingSendRef.current = true;
@@ -211,6 +211,13 @@ export function Dictate({ focus }: ComposerButtonProps) {
 			document.removeEventListener("keydown", onKeyDown, true);
 		};
 	}, [phase, stopRecording]);
+
+	// Keep the caret in the field at its end while recording: put it there once the recording phase rendered, and
+	// again after each live insert (the editor's own insert follows the editor's caret).
+	useEffect(() => {
+		if (phase !== "recording") return;
+		actions.focus({ at: "end" });
+	}, [phase, actions]);
 
 	// In this composer plain Enter sends and Shift+Enter keeps the line break; after the editor's own handlers (Enter
 	// picking a suggestion item consumes the press first, its default prevented).
@@ -254,6 +261,7 @@ export function Dictate({ focus }: ComposerButtonProps) {
 			if (!live.placed) {
 				if (desired === "") return true;
 				actions.insert(desired, { space: true });
+				actions.focus({ at: "end" });
 				const after = snapshot();
 				if (after === current) return true;
 				liveRef.current = { placed: true, degraded: false, prefix: current, expected: after, text: desired };
@@ -275,6 +283,7 @@ export function Dictate({ focus }: ComposerButtonProps) {
 				return true;
 			}
 			actions.insert(desired, { space: true });
+			actions.focus({ at: "end" });
 			const after = snapshot();
 			if (after === live.prefix) {
 				liveRef.current = freshLive();
